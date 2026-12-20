@@ -201,6 +201,13 @@ fun FullscreenLyricsContent(
     val coroutineScope = rememberCoroutineScope()
     val localDensity = LocalDensity.current
     val windowInsets = WindowInsets.systemBars
+    // The status bar is hidden while idle, which would shrink this inset to 0 and shift the page up.
+    // Keep the largest top inset seen so the layout stays put.
+    val liveTopInset = with(localDensity) { windowInsets.getTop(localDensity).toDp() }
+    var stableTopInset by remember { mutableStateOf(liveTopInset) }
+    LaunchedEffect(liveTopInset) {
+        if (liveTopInset > stableTopInset) stableTopInset = liveTopInset
+    }
 
     var sliderValue by rememberSaveable {
         mutableFloatStateOf(0f)
@@ -372,10 +379,7 @@ fun FullscreenLyricsContent(
                                     with(localDensity) {
                                         windowInsets.getBottom(localDensity).toDp()
                                     },
-                                top =
-                                    with(localDensity) {
-                                        windowInsets.getTop(localDensity).toDp()
-                                    },
+                                top = stableTopInset,
                             ),
                 ) {
                     if (isDesktop) {
@@ -390,7 +394,8 @@ fun FullscreenLyricsContent(
                     Row(
                         modifier =
                             Modifier
-                                .graphicsLayer { alpha = 1f - idleProgress }
+                                // AMOLED idle: logo, title and artist stay, a little dimmer.
+                                .graphicsLayer { alpha = 1f - (1f - IDLE_LYRICS_ALPHA) * idleProgress }
                                 .fillMaxWidth()
                                 .padding(horizontal = 36.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -483,6 +488,11 @@ fun FullscreenLyricsContent(
 
                         Spacer(modifier = Modifier.width(12.dp))
 
+                        // AMOLED idle: the action buttons fade out, the song info stays.
+                        Row(
+                            modifier = Modifier.graphicsLayer { alpha = 1f - idleProgress },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                         // Like Button (Heart)
                         HeartCheckBox(
                             checked = controllerState.isLiked,
@@ -516,6 +526,7 @@ fun FullscreenLyricsContent(
                                 tint = Color.White,
                             )
                         }
+                        }
                     }
 
                     // Lyrics Content - Expands when controls are hidden
@@ -548,6 +559,7 @@ fun FullscreenLyricsContent(
                             // bands show on the black page.
                             color = if (isIdle) Color.Black else color,
                             backdrop = backdrop,
+                            hideControls = isIdle,
                         )
                     }
 
@@ -1214,6 +1226,7 @@ private fun FullscreenLyricsList(
     sharedViewModel: SharedViewModel,
     color: Color,
     backdrop: PlatformBackdrop,
+    hideControls: Boolean = false,
 ) {
     val lyricsOffsetMs by sharedViewModel.getLyricsOffsetMs().collectAsStateWithLifecycle(0)
     Box(modifier = Modifier.fillMaxSize()) {
@@ -1251,7 +1264,7 @@ private fun FullscreenLyricsList(
         // Bottom-start, clear of the offset button at bottom-end; glass like the rest of this page's
         // floating chrome. Shows only what the remote config places under the lyrics, and only over
         // lyrics, as on the Apple Music player's Lyrics tab.
-        if (lyricsData != null) {
+        if (lyricsData != null && !hideControls) {
             LyricsPromoLine(
                 backdrop = backdrop,
                 modifier =
@@ -1263,7 +1276,7 @@ private fun FullscreenLyricsList(
         }
         // Here rather than in either layout, so portrait, landscape and Desktop all get it. Bottom-end,
         // over the dimmest lines. Glass, like the rest of this page's floating chrome.
-        if (lyricsData.hasTiming()) {
+        if (lyricsData.hasTiming() && !hideControls) {
             LyricsOffsetFloatingControl(
                 offsetMs = lyricsOffsetMs,
                 onOffsetChange = { sharedViewModel.setLyricsOffsetMs(it) },
