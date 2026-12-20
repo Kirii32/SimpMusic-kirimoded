@@ -8,6 +8,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -60,10 +61,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
@@ -85,6 +90,7 @@ import com.maxrave.simpmusic.expect.ui.PlatformBackdrop
 import com.maxrave.simpmusic.expect.ui.isLyricsBlurSupported
 import com.maxrave.simpmusic.expect.ui.layerBackdrop
 import com.maxrave.simpmusic.expect.ui.rememberBackdrop
+import com.maxrave.simpmusic.extension.IdleScreenDim
 import com.maxrave.simpmusic.extension.KeepScreenOn
 import com.maxrave.simpmusic.extension.LeftToRight
 import com.maxrave.simpmusic.extension.formatDuration
@@ -125,8 +131,10 @@ import com.maxrave.simpmusic.ui.theme.typo
 import com.maxrave.simpmusic.viewModel.NowPlayingScreenData
 import com.maxrave.simpmusic.viewModel.SharedViewModel
 import com.maxrave.simpmusic.viewModel.UIEvent
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.compose.resources.stringResource
 import simpmusic.composeapp.generated.resources.Res
 import simpmusic.composeapp.generated.resources.share_lyrics
@@ -137,6 +145,12 @@ import kotlin.math.sin
 
 // The gutter this sheet has always used for its lyrics column.
 private val FULLSCREEN_LYRICS_GUTTER = 50.dp
+
+// AMOLED idle mode: after IDLE_TIMEOUT_MS without a touch, the portrait page fades to pure black,
+// dims the lyrics and lowers the screen brightness. Any touch brings everything back.
+private const val IDLE_TIMEOUT_MS = 30_000L
+private const val IDLE_BRIGHTNESS = 0.05f
+private const val IDLE_LYRICS_ALPHA = 0.6f
 
 // Landscape insets. Desktop's top leaves room for the chrome row drawn over the layout (a 48dp
 // pill inside 12dp of padding); Android's sits below the status bar instead.
@@ -258,6 +272,31 @@ fun FullscreenLyricsContent(
     // the render-feedback loop that crashes the RuntimeShader.
     val backdrop = rememberBackdrop(Color.Black)
 
+    // ── AMOLED idle mode ────────────────────────────────────────────────────────────────────────
+    // Touches are pushed into a channel instead of a state, so scrolling the lyrics never
+    // recomposes this page. isIdle only flips on the two transitions.
+    val idleEnabled = !isLandscape && screenDataState.lyricsData != null
+    var isIdle by remember { mutableStateOf(false) }
+    val touches = remember { Channel<Unit>(Channel.CONFLATED) }
+    LaunchedEffect(idleEnabled) {
+        isIdle = false
+        if (!idleEnabled) return@LaunchedEffect
+        while (true) {
+            val touched = withTimeoutOrNull(IDLE_TIMEOUT_MS) { touches.receive() }
+            if (touched == null) {
+                isIdle = true
+                touches.receive() // wait for the next touch
+                isIdle = false
+            }
+        }
+    }
+    val idleProgress by animateFloatAsState(
+        targetValue = if (isIdle) 1f else 0f,
+        animationSpec = tween(1500),
+        label = "amoledIdle",
+    )
+    IdleScreenDim(active = isIdle, brightness = IDLE_BRIGHTNESS)
+
     Box(
         modifier =
             Modifier
@@ -265,7 +304,14 @@ fun FullscreenLyricsContent(
                 // The sheet host paints black under this page. The Popup host on Desktop paints
                 // nothing, and the gradient's translucent stops would let the app show through.
                 .background(Color.Black)
-                .clickable(
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitPointerEvent(PointerEventPass.Initial)
+                            touches.trySend(Unit)
+                        }
+                    }
+                }.clickable(
                     indication = null,
                     interactionSource = remember { MutableInteractionSource() },
                 ) {
@@ -308,6 +354,14 @@ fun FullscreenLyricsContent(
                     AnimatedLyricsGradientBackground(color = color, modifier = backgroundModifier)
                 }
 
+                // AMOLED idle: pure black fading in over the background.
+                Box(
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .drawBehind { drawRect(Color.Black.copy(alpha = idleProgress)) },
+                )
+
                 // ── Foreground content column ─────────────────────────────────────
                 Column(
                     modifier =
@@ -336,6 +390,7 @@ fun FullscreenLyricsContent(
                     Row(
                         modifier =
                             Modifier
+                                .graphicsLayer { alpha = 1f - idleProgress }
                                 .fillMaxWidth()
                                 .padding(horizontal = 36.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -469,6 +524,8 @@ fun FullscreenLyricsContent(
                             Modifier
                                 .weight(1f)
                                 .fillMaxWidth()
+                                // AMOLED idle: the lyrics dim a little so a static line burns in less.
+                                .graphicsLayer { alpha = 1f - (1f - IDLE_LYRICS_ALPHA) * idleProgress }
                                 // Same TOTAL gutter either way, just split differently. The Apple
                                 // renderer applies AppleMusicLyricPaddingX itself so its blur has
                                 // margin to spill into, so the sheet contributes the remainder — the
@@ -487,249 +544,253 @@ fun FullscreenLyricsContent(
                         FullscreenLyricsList(
                             lyricsData = screenDataState.lyricsData,
                             sharedViewModel = sharedViewModel,
-                            color = color,
+                            // The scroll shadows are tinted with this; black while idle so no coloured
+                            // bands show on the black page.
+                            color = if (isIdle) Color.Black else color,
                             backdrop = backdrop,
                         )
                     }
 
-                    // Progress Bar and Time - Always visible
-                    LeftToRight {
-                        Column {
-                            // Real Slider
-                            Box(
-                                Modifier
-                                    .padding(
-                                        top = 15.dp,
-                                    ).padding(horizontal = 40.dp),
-                            ) {
+                    // Progress Bar and Time - Always visible (fades out in AMOLED idle)
+                    Box(modifier = Modifier.graphicsLayer { alpha = 1f - idleProgress }) {
+                        LeftToRight {
+                            Column {
+                                // Real Slider
                                 Box(
-                                    modifier =
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .height(24.dp),
-                                    contentAlignment = Alignment.Center,
+                                    Modifier
+                                        .padding(
+                                            top = 15.dp,
+                                        ).padding(horizontal = 40.dp),
                                 ) {
-                                    Crossfade(timelineState.loading) {
-                                        if (it) {
-                                            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                                                LinearProgressIndicator(
-                                                    modifier =
-                                                        Modifier
-                                                            .fillMaxWidth()
-                                                            .height(4.dp)
-                                                            .padding(
-                                                                horizontal = 3.dp,
-                                                            ).clip(
-                                                                RoundedCornerShape(8.dp),
-                                                            ),
-                                                    color = Color.Gray,
-                                                    trackColor = Color.DarkGray,
-                                                    strokeCap = StrokeCap.Round,
-                                                )
-                                            }
-                                        } else {
-                                            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                                                LinearProgressIndicator(
-                                                    progress = { timelineState.bufferedPercent.toFloat() / 100 },
-                                                    modifier =
-                                                        Modifier
-                                                            .fillMaxWidth()
-                                                            .height(4.dp)
-                                                            .padding(
-                                                                horizontal = 3.dp,
-                                                            ).clip(
-                                                                RoundedCornerShape(8.dp),
-                                                            ),
-                                                    color = Color.Gray,
-                                                    trackColor = Color.DarkGray,
-                                                    strokeCap = StrokeCap.Round,
-                                                    drawStopIndicator = {},
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
-                                    ValueSlider(
-                                        // Fraction, not 0..100 — see the note in NowPlayingScreen:
-                                        // material3 alpha25 drops valueRange on its binary-compatibility
-                                        // overload.
-                                        value = state.sliderHandover.shown(sliderValue / 100f),
-                                        onValueChange = {
-                                            state.sliderHandover.stop()
-                                            sharedViewModel.onUIEvent(
-                                                UIEvent.UpdateProgress(it * 100f),
-                                            )
-                                        },
+                                    Box(
                                         modifier =
                                             Modifier
                                                 .fillMaxWidth()
-                                                .padding(top = 3.dp)
-                                                .align(
-                                                    Alignment.TopCenter,
-                                                ),
-                                        track = { sliderState ->
-                                            Box(contentAlignment = Alignment.CenterStart) {
-                                                HandoverHalo(state.sliderHandover, fraction = sliderValue / 100f, height = 5.dp, light = state.crossfadeLight)
-                                                SliderDefaults.Track(
+                                                .height(24.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Crossfade(timelineState.loading) {
+                                            if (it) {
+                                                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                                                    LinearProgressIndicator(
+                                                        modifier =
+                                                            Modifier
+                                                                .fillMaxWidth()
+                                                                .height(4.dp)
+                                                                .padding(
+                                                                    horizontal = 3.dp,
+                                                                ).clip(
+                                                                    RoundedCornerShape(8.dp),
+                                                                ),
+                                                        color = Color.Gray,
+                                                        trackColor = Color.DarkGray,
+                                                        strokeCap = StrokeCap.Round,
+                                                    )
+                                                }
+                                            } else {
+                                                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                                                    LinearProgressIndicator(
+                                                        progress = { timelineState.bufferedPercent.toFloat() / 100 },
+                                                        modifier =
+                                                            Modifier
+                                                                .fillMaxWidth()
+                                                                .height(4.dp)
+                                                                .padding(
+                                                                    horizontal = 3.dp,
+                                                                ).clip(
+                                                                    RoundedCornerShape(8.dp),
+                                                                ),
+                                                        color = Color.Gray,
+                                                        trackColor = Color.DarkGray,
+                                                        strokeCap = StrokeCap.Round,
+                                                        drawStopIndicator = {},
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                                        ValueSlider(
+                                            // Fraction, not 0..100 — see the note in NowPlayingScreen:
+                                            // material3 alpha25 drops valueRange on its binary-compatibility
+                                            // overload.
+                                            value = state.sliderHandover.shown(sliderValue / 100f),
+                                            onValueChange = {
+                                                state.sliderHandover.stop()
+                                                sharedViewModel.onUIEvent(
+                                                    UIEvent.UpdateProgress(it * 100f),
+                                                )
+                                            },
+                                            modifier =
+                                                Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(top = 3.dp)
+                                                    .align(
+                                                        Alignment.TopCenter,
+                                                    ),
+                                            track = { sliderState ->
+                                                Box(contentAlignment = Alignment.CenterStart) {
+                                                    HandoverHalo(state.sliderHandover, fraction = sliderValue / 100f, height = 5.dp, light = state.crossfadeLight)
+                                                    SliderDefaults.Track(
+                                                        modifier =
+                                                            Modifier
+                                                                .height(5.dp),
+                                                        enabled = true,
+                                                        sliderState = sliderState,
+                                                        colors =
+                                                            SliderDefaults.colors().copy(
+                                                                thumbColor = Color.White,
+                                                                activeTrackColor = Color.White,
+                                                                inactiveTrackColor = Color.Transparent,
+                                                            ),
+                                                        thumbTrackGapSize = 0.dp,
+                                                        drawTick = { _, _ -> },
+                                                        drawStopIndicator = null,
+                                                    )
+                                                }
+                                            },
+                                            thumb = {
+                                                SliderDefaults.Thumb(
                                                     modifier =
                                                         Modifier
-                                                            .height(5.dp),
-                                                    enabled = true,
-                                                    sliderState = sliderState,
+                                                            .height(18.dp)
+                                                            .width(8.dp)
+                                                            .padding(
+                                                                vertical = 4.dp,
+                                                            ),
+                                                    thumbSize = DpSize(8.dp, 8.dp),
+                                                    interactionSource =
+                                                        remember {
+                                                            MutableInteractionSource()
+                                                        },
                                                     colors =
                                                         SliderDefaults.colors().copy(
                                                             thumbColor = Color.White,
                                                             activeTrackColor = Color.White,
                                                             inactiveTrackColor = Color.Transparent,
                                                         ),
-                                                    thumbTrackGapSize = 0.dp,
-                                                    drawTick = { _, _ -> },
-                                                    drawStopIndicator = null,
+                                                    enabled = true,
                                                 )
-                                            }
-                                        },
-                                        thumb = {
-                                            SliderDefaults.Thumb(
-                                                modifier =
-                                                    Modifier
-                                                        .height(18.dp)
-                                                        .width(8.dp)
-                                                        .padding(
-                                                            vertical = 4.dp,
-                                                        ),
-                                                thumbSize = DpSize(8.dp, 8.dp),
-                                                interactionSource =
-                                                    remember {
-                                                        MutableInteractionSource()
-                                                    },
-                                                colors =
-                                                    SliderDefaults.colors().copy(
-                                                        thumbColor = Color.White,
-                                                        activeTrackColor = Color.White,
-                                                        inactiveTrackColor = Color.Transparent,
-                                                    ),
-                                                enabled = true,
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-                            LazyColumn {
-                                item {
-                                    // Time Layout
-                                    Row(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 40.dp),
-                                    ) {
-                                        Text(
-                                            text = if (timelineState.isLive) "" else formatDuration(timelineState.current),
-                                            style = typo().bodyMedium,
-                                            modifier = Modifier.weight(1f),
-                                            textAlign = TextAlign.Left,
-                                        )
-                                        CrossfadeLabel(
-                                            crossfading = timelineState.isCrossfading,
-                                            outgoingCover = state.outgoingCover,
-                                            incomingCover = state.incomingCover,
-                                            style = typo().bodyMedium,
-                                            light = state.crossfadeLight,
-                                        )
-                                        Text(
-                                            text = timelineState.lengthLabel(),
-                                            style = typo().bodyMedium,
-                                            modifier = Modifier.weight(1f),
-                                            textAlign = TextAlign.Right,
+                                            },
                                         )
                                     }
-
-                                    Spacer(
-                                        modifier =
+                                }
+                                LazyColumn {
+                                    item {
+                                        // Time Layout
+                                        Row(
                                             Modifier
                                                 .fillMaxWidth()
-                                                .height(5.dp),
-                                    )
-                                }
-
-                                item {
-                                    // Control Buttons - Animated visibility
-                                    AnimatedVisibility(
-                                        visible = showControlButtons,
-                                        enter =
-                                            expandVertically(
-                                                tween(300),
-                                            ),
-                                        exit =
-                                            shrinkVertically(
-                                                tween(300),
-                                            ),
-                                    ) {
-                                        PlayerControlLayout(controllerState) {
-                                            sharedViewModel.onUIEvent(it)
+                                                .padding(horizontal = 40.dp),
+                                        ) {
+                                            Text(
+                                                text = if (timelineState.isLive) "" else formatDuration(timelineState.current),
+                                                style = typo().bodyMedium,
+                                                modifier = Modifier.weight(1f),
+                                                textAlign = TextAlign.Left,
+                                            )
+                                            CrossfadeLabel(
+                                                crossfading = timelineState.isCrossfading,
+                                                outgoingCover = state.outgoingCover,
+                                                incomingCover = state.incomingCover,
+                                                style = typo().bodyMedium,
+                                                light = state.crossfadeLight,
+                                            )
+                                            Text(
+                                                text = timelineState.lengthLabel(),
+                                                style = typo().bodyMedium,
+                                                modifier = Modifier.weight(1f),
+                                                textAlign = TextAlign.Right,
+                                            )
                                         }
-                                    }
-                                    AnimatedVisibility(
-                                        visible = showControlButtons,
-                                        enter =
-                                            expandVertically(
-                                                tween(300),
-                                            ),
-                                        exit =
-                                            shrinkVertically(
-                                                tween(300),
-                                            ),
-                                    ) {
-                                        // List Bottom Buttons
-                                        Box(
+
+                                        Spacer(
                                             modifier =
                                                 Modifier
-                                                    .height(32.dp)
                                                     .fillMaxWidth()
-                                                    .padding(horizontal = 40.dp),
+                                                    .height(5.dp),
+                                        )
+                                    }
+
+                                    item {
+                                        // Control Buttons - Animated visibility
+                                        AnimatedVisibility(
+                                            visible = showControlButtons,
+                                            enter =
+                                                expandVertically(
+                                                    tween(300),
+                                                ),
+                                            exit =
+                                                shrinkVertically(
+                                                    tween(300),
+                                                ),
                                         ) {
-                                            IconButton(
+                                            PlayerControlLayout(controllerState) {
+                                                sharedViewModel.onUIEvent(it)
+                                            }
+                                        }
+                                        AnimatedVisibility(
+                                            visible = showControlButtons,
+                                            enter =
+                                                expandVertically(
+                                                    tween(300),
+                                                ),
+                                            exit =
+                                                shrinkVertically(
+                                                    tween(300),
+                                                ),
+                                        ) {
+                                            // List Bottom Buttons
+                                            Box(
                                                 modifier =
                                                     Modifier
-                                                        .size(24.dp)
-                                                        .aspectRatio(1f)
-                                                        .align(Alignment.CenterStart)
-                                                        .clip(
-                                                            CircleShape,
-                                                        ),
-                                                onClick = {
-                                                    showInfoBottomSheet = true
-                                                    showControlButtons = true
-                                                },
+                                                        .height(32.dp)
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 40.dp),
                                             ) {
-                                                Icon(imageVector = SimpIcons.Info, tint = Color.White, contentDescription = "")
-                                            }
-                                            Row(
-                                                Modifier.align(Alignment.CenterEnd),
-                                            ) {
-                                                Spacer(modifier = Modifier.size(8.dp))
                                                 IconButton(
                                                     modifier =
                                                         Modifier
                                                             .size(24.dp)
                                                             .aspectRatio(1f)
+                                                            .align(Alignment.CenterStart)
                                                             .clip(
                                                                 CircleShape,
                                                             ),
                                                     onClick = {
-                                                        showQueueBottomSheet = true
+                                                        showInfoBottomSheet = true
                                                         showControlButtons = true
                                                     },
                                                 ) {
-                                                    Icon(
-                                                        imageVector = SimpIcons.QueueMusic,
-                                                        tint = Color.White,
-                                                        contentDescription = "",
-                                                    )
+                                                    Icon(imageVector = SimpIcons.Info, tint = Color.White, contentDescription = "")
+                                                }
+                                                Row(
+                                                    Modifier.align(Alignment.CenterEnd),
+                                                ) {
+                                                    Spacer(modifier = Modifier.size(8.dp))
+                                                    IconButton(
+                                                        modifier =
+                                                            Modifier
+                                                                .size(24.dp)
+                                                                .aspectRatio(1f)
+                                                                .clip(
+                                                                    CircleShape,
+                                                                ),
+                                                        onClick = {
+                                                            showQueueBottomSheet = true
+                                                            showControlButtons = true
+                                                        },
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = SimpIcons.QueueMusic,
+                                                            tint = Color.White,
+                                                            contentDescription = "",
+                                                        )
+                                                    }
                                                 }
                                             }
+                                            Spacer(modifier = Modifier.height(20.dp))
                                         }
-                                        Spacer(modifier = Modifier.height(20.dp))
                                     }
                                 }
                             }
@@ -740,6 +801,20 @@ fun FullscreenLyricsContent(
                     if (!showControlButtons) {
                         Spacer(modifier = Modifier.height(20.dp))
                     }
+                }
+
+                // AMOLED idle: swallow the touch that wakes the page, so it cannot hit a hidden
+                // button. The root Box still sees it (Initial pass) and ends the idle state.
+                if (isIdle) {
+                    Box(
+                        modifier =
+                            Modifier
+                                .fillMaxSize()
+                                .clickable(
+                                    indication = null,
+                                    interactionSource = remember { MutableInteractionSource() },
+                                ) { },
+                    )
                 }
             }
         }
