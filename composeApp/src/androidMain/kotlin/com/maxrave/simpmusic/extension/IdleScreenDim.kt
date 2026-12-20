@@ -7,6 +7,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 
 private tailrec fun Context.findHostActivity(): Activity? = when (this) {
     is Activity -> this
@@ -27,10 +29,14 @@ actual fun IdleScreenDim(active: Boolean, brightness: Float) {
         val previous = windows.map { it.attributes.screenBrightness }
         windows.forEach { w ->
             w.attributes = w.attributes.apply { screenBrightness = brightness }
+            WindowCompat.getInsetsController(w, w.decorView)
+                .hide(WindowInsetsCompat.Type.statusBars())
         }
         onDispose {
             windows.forEachIndexed { i, w ->
                 w.attributes = w.attributes.apply { screenBrightness = previous[i] }
+                WindowCompat.getInsetsController(w, w.decorView)
+                    .show(WindowInsetsCompat.Type.statusBars())
             }
         }
     }
