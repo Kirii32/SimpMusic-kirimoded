@@ -86,5 +86,14 @@ fun AlwaysOnDisplaySettingGroup(viewModel: SettingsViewModel) {
                 )
             },
         )
+        SettingItem(
+            title = "Luôn hiện nút phát nhạc",
+            subtitle =
+                "Giữ các nút phát/tạm dừng, bài trước, bài sau ở màn hình lời bài hát để chuyển " +
+                    "bài nhanh, không phải chạm màn hình để gọi chúng lên. Khi Always on display " +
+                    "đang bật, các nút và thanh tiến trình vẫn dùng được mà không tắt chế độ này.",
+            smallSubtitle = true,
+            switch = (aod.alwaysShowControls to { value -> AodSettings.update { it.copy(alwaysShowControls = value) } }),
+        )
     }
 }
