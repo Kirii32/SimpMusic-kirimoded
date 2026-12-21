@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -74,6 +75,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
@@ -146,11 +148,24 @@ import kotlin.math.sin
 // The gutter this sheet has always used for its lyrics column.
 private val FULLSCREEN_LYRICS_GUTTER = 50.dp
 
-// AMOLED idle mode: after IDLE_TIMEOUT_MS without a touch, the portrait page fades to pure black,
-// dims the lyrics and lowers the screen brightness. Any touch brings everything back.
-private const val IDLE_TIMEOUT_MS = 30_000L
-private const val IDLE_BRIGHTNESS = 0.05f
+// Always on display (AOD): after the configured time without a touch, the portrait page fades to pure
+// black, dims what stays on screen and lowers the screen brightness. Any touch brings it all back.
+internal data class AodConfig(
+    val enabled: Boolean = true,
+    val timeoutSec: Int = 30,
+    val brightness: Float = 0.05f,
+    val pixelShift: Boolean = true,
+)
+
+// TODO: swap for the values stored in Settings > Always on display.
+@Composable
+internal fun rememberAodConfig(): AodConfig = remember { AodConfig() }
+
 private const val IDLE_LYRICS_ALPHA = 0.6f
+
+// Pixel shift: every minute the page glides to the next spot of this pattern (dp, x to y).
+private const val PIXEL_SHIFT_INTERVAL_MS = 60_000L
+private val PIXEL_SHIFT_PATTERN = listOf(0 to 0, 4 to 3, -4 to 4, 3 to -4, -3 to -3)
 
 // Landscape insets. Desktop's top leaves room for the chrome row drawn over the layout (a 48dp
 // pill inside 12dp of padding); Android's sits below the status bar instead.
@@ -282,14 +297,15 @@ fun FullscreenLyricsContent(
     // ── AMOLED idle mode ────────────────────────────────────────────────────────────────────────
     // Touches are pushed into a channel instead of a state, so scrolling the lyrics never
     // recomposes this page. isIdle only flips on the two transitions.
-    val idleEnabled = !isLandscape && screenDataState.lyricsData != null
+    val aod = rememberAodConfig()
+    val idleEnabled = aod.enabled && !isLandscape && screenDataState.lyricsData != null
     var isIdle by remember { mutableStateOf(false) }
     val touches = remember { Channel<Unit>(Channel.CONFLATED) }
-    LaunchedEffect(idleEnabled) {
+    LaunchedEffect(idleEnabled, aod.timeoutSec) {
         isIdle = false
         if (!idleEnabled) return@LaunchedEffect
         while (true) {
-            val touched = withTimeoutOrNull(IDLE_TIMEOUT_MS) { touches.receive() }
+            val touched = withTimeoutOrNull(aod.timeoutSec * 1000L) { touches.receive() }
             if (touched == null) {
                 isIdle = true
                 touches.receive() // wait for the next touch
@@ -302,7 +318,30 @@ fun FullscreenLyricsContent(
         animationSpec = tween(1500),
         label = "amoledIdle",
     )
-    IdleScreenDim(active = isIdle, brightness = IDLE_BRIGHTNESS)
+    IdleScreenDim(active = isIdle, brightness = aod.brightness)
+
+    // Pixel shift: while idle the page glides a few dp to a new spot every minute, so no pixel
+    // shows the same thing for hours. The glide is slow, so it reads as drift, not as a jump.
+    var shiftStep by remember { mutableStateOf(0) }
+    LaunchedEffect(isIdle, aod.pixelShift) {
+        shiftStep = 0
+        if (!isIdle || !aod.pixelShift) return@LaunchedEffect
+        while (true) {
+            delay(PIXEL_SHIFT_INTERVAL_MS)
+            shiftStep = (shiftStep + 1) % PIXEL_SHIFT_PATTERN.size
+        }
+    }
+    val shiftSpec = if (isIdle) tween<Float>(3000) else tween<Float>(250)
+    val shiftX by animateFloatAsState(
+        targetValue = PIXEL_SHIFT_PATTERN[shiftStep].first.toFloat(),
+        animationSpec = shiftSpec,
+        label = "aodShiftX",
+    )
+    val shiftY by animateFloatAsState(
+        targetValue = PIXEL_SHIFT_PATTERN[shiftStep].second.toFloat(),
+        animationSpec = shiftSpec,
+        label = "aodShiftY",
+    )
 
     Box(
         modifier =
@@ -374,6 +413,7 @@ fun FullscreenLyricsContent(
                     modifier =
                         Modifier
                             .fillMaxSize()
+                            .offset { IntOffset(shiftX.dp.roundToPx(), shiftY.dp.roundToPx()) }
                             .padding(
                                 bottom =
                                     with(localDensity) {
@@ -563,8 +603,13 @@ fun FullscreenLyricsContent(
                         )
                     }
 
-                    // Progress Bar and Time - Always visible (fades out in AMOLED idle)
-                    Box(modifier = Modifier.graphicsLayer { alpha = 1f - idleProgress }) {
+                    // Progress Bar and Time - stay on screen in AOD, a little dimmer
+                    Box(
+                        modifier =
+                            Modifier.graphicsLayer {
+                                alpha = 1f - (1f - IDLE_LYRICS_ALPHA) * idleProgress
+                            },
+                    ) {
                         LeftToRight {
                             Column {
                                 // Real Slider
