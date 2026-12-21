@@ -54,9 +54,11 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -69,10 +71,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntOffset
@@ -93,6 +100,7 @@ import com.maxrave.simpmusic.expect.ui.isLyricsBlurSupported
 import com.maxrave.simpmusic.expect.ui.layerBackdrop
 import com.maxrave.simpmusic.expect.ui.rememberBackdrop
 import com.maxrave.simpmusic.extension.IdleScreenDim
+import com.maxrave.simpmusic.extension.rememberAodConfig
 import com.maxrave.simpmusic.extension.KeepScreenOn
 import com.maxrave.simpmusic.extension.LeftToRight
 import com.maxrave.simpmusic.extension.formatDuration
@@ -150,16 +158,8 @@ private val FULLSCREEN_LYRICS_GUTTER = 50.dp
 
 // Always on display (AOD): after the configured time without a touch, the portrait page fades to pure
 // black, dims what stays on screen and lowers the screen brightness. Any touch brings it all back.
-internal data class AodConfig(
-    val enabled: Boolean = true,
-    val timeoutSec: Int = 30,
-    val brightness: Float = 0.05f,
-    val pixelShift: Boolean = true,
-)
-
-// TODO: swap for the values stored in Settings > Always on display.
-@Composable
-internal fun rememberAodConfig(): AodConfig = remember { AodConfig() }
+// The settings themselves (AodConfig, rememberAodConfig) live in extension/AodSettings.kt and are
+// edited under Settings > Always on display.
 
 private const val IDLE_LYRICS_ALPHA = 0.6f
 
@@ -343,6 +343,22 @@ fun FullscreenLyricsContent(
         label = "aodShiftY",
     )
 
+    // The "player zone": progress bar, times and playback buttons. It keeps working while the page is
+    // in AOD: a touch inside it neither wakes the page nor reaches the blocker drawn above the lyrics.
+    val rootCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val zoneCoords = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    val zoneTick = remember { mutableIntStateOf(0) }
+    val idleNow by rememberUpdatedState(isIdle)
+    val zoneTopLocal: () -> Float? = {
+        val root = rootCoords[0]
+        val zone = zoneCoords[0]
+        if (root != null && zone != null && root.isAttached && zone.isAttached) {
+            root.localPositionOf(zone, Offset.Zero).y
+        } else {
+            null
+        }
+    }
+
     Box(
         modifier =
             Modifier
@@ -350,11 +366,21 @@ fun FullscreenLyricsContent(
                 // The sheet host paints black under this page. The Popup host on Desktop paints
                 // nothing, and the gradient's translucent stops would let the app show through.
                 .background(Color.Black)
+                .onGloballyPositioned { rootCoords[0] = it }
                 .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
-                            awaitPointerEvent(PointerEventPass.Initial)
-                            touches.trySend(Unit)
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (idleNow) {
+                                // In AOD only a press above the player zone wakes the page.
+                                if (event.type == PointerEventType.Press) {
+                                    val top = zoneTopLocal()
+                                    val y = event.changes.firstOrNull()?.position?.y
+                                    if (top == null || y == null || y < top) touches.trySend(Unit)
+                                }
+                            } else {
+                                touches.trySend(Unit)
+                            }
                         }
                     }
                 }.clickable(
@@ -606,9 +632,13 @@ fun FullscreenLyricsContent(
                     // Progress Bar and Time - stay on screen in AOD, a little dimmer
                     Box(
                         modifier =
-                            Modifier.graphicsLayer {
-                                alpha = 1f - (1f - IDLE_LYRICS_ALPHA) * idleProgress
-                            },
+                            Modifier
+                                .onGloballyPositioned {
+                                    zoneCoords[0] = it
+                                    zoneTick.intValue++
+                                }.graphicsLayer {
+                                    alpha = 1f - (1f - IDLE_LYRICS_ALPHA) * idleProgress
+                                },
                     ) {
                         LeftToRight {
                             Column {
@@ -772,7 +802,7 @@ fun FullscreenLyricsContent(
                                     item {
                                         // Control Buttons - Animated visibility
                                         AnimatedVisibility(
-                                            visible = showControlButtons,
+                                            visible = showControlButtons || aod.alwaysShowControls,
                                             enter =
                                                 expandVertically(
                                                     tween(300),
@@ -860,14 +890,21 @@ fun FullscreenLyricsContent(
                     }
                 }
 
-                // AMOLED idle: swallow the touch that wakes the page, so it cannot hit a hidden
-                // button. The root Box still sees it (Initial pass) and ends the idle state.
+                // AMOLED idle: covers everything above the player zone, so the touch that wakes the page
+                // cannot hit a hidden button. The root Box still sees it (Initial pass) and ends idle.
                 if (isIdle) {
                     Box(
                         modifier =
                             Modifier
-                                .fillMaxSize()
-                                .clickable(
+                                .layout { measurable, constraints ->
+                                    zoneTick.intValue // re-layout whenever the player zone moves
+                                    val h =
+                                        (zoneTopLocal() ?: constraints.maxHeight.toFloat())
+                                            .toInt()
+                                            .coerceIn(0, constraints.maxHeight)
+                                    val placeable = measurable.measure(Constraints.fixed(constraints.maxWidth, h))
+                                    layout(constraints.maxWidth, h) { placeable.place(0, 0) }
+                                }.clickable(
                                     indication = null,
                                     interactionSource = remember { MutableInteractionSource() },
                                 ) { },
