@@ -47,3 +47,4 @@ jobs:
         with:
           name: app-debug
           path: androidApp/build/outputs/apk/debug/*.apk
+          #rebuild
