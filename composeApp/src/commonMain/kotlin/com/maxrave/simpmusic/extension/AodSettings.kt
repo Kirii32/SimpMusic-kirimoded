@@ -14,6 +14,7 @@ internal data class AodConfig(
     val timeoutSec: Int = 30,
     val brightness: Float = 0.05f,
     val pixelShift: Boolean = true,
+    val alwaysShowControls: Boolean = true,
 )
 
 interface AodKeyValueStore {
@@ -42,6 +43,7 @@ internal object AodSettings {
                 timeoutSec = s.getInt("timeout_sec", 30),
                 brightness = s.getFloat("brightness", 0.05f),
                 pixelShift = s.getBoolean("pixel_shift", true),
+                alwaysShowControls = s.getBoolean("always_show_controls", true),
             )
     }
 
@@ -53,6 +55,7 @@ internal object AodSettings {
             s.putInt("timeout_sec", next.timeoutSec)
             s.putFloat("brightness", next.brightness)
             s.putBoolean("pixel_shift", next.pixelShift)
+            s.putBoolean("always_show_controls", next.alwaysShowControls)
         }
     }
 }
