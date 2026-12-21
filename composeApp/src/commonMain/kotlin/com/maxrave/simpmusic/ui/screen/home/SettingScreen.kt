@@ -1345,6 +1345,9 @@ fun SettingScreen(
                     }
                 }
             }
+                        item(key = "always_on_display") {
+                                        AlwaysOnDisplaySettingGroup(viewModel)
+                                                    }
             item(key = "content") {
                 SettingGroup(title = stringResource(Res.string.content)) {
                     SettingItem(
